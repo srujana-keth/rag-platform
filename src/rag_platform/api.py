@@ -19,10 +19,12 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from rag_platform.auth.middleware import require_tenant
+from rag_platform.auth.tenant import TenantInfo
 from rag_platform.config import settings
 from rag_platform.ingestion.chunker import RecursiveChunker
 from rag_platform.ingestion.embedder import Embedder
@@ -159,14 +161,14 @@ async def health() -> dict[str, str]:
 
 
 @app.post("/v1/ingest", response_model=IngestResponse)
-async def ingest(request: IngestRequest) -> IngestResponse:
+async def ingest(
+    request: IngestRequest,
+    tenant: TenantInfo = Depends(require_tenant),
+) -> IngestResponse:
     """Ingest a document: chunk it, embed it, store it.
 
-    Flow:
-      1. Create a Document from the request
-      2. Split into chunks using recursive chunker
-      3. Embed chunks and store in Qdrant (dense)
-      4. Index chunks in BM25 (sparse)
+    Requires X-API-Key header when auth is enabled.
+    Documents are stored in the tenant's namespaced collection.
     """
     if not request.content.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty.")
@@ -189,12 +191,14 @@ async def ingest(request: IngestRequest) -> IngestResponse:
 
 
 @app.post("/v1/query", response_model=QueryResponse)
-async def query(request: QueryRequest) -> QueryResponse:
+async def query(
+    request: QueryRequest,
+    tenant: TenantInfo = Depends(require_tenant),
+) -> QueryResponse:
     """Full RAG pipeline: retrieve -> rerank -> generate.
 
-    1. Retrieve candidates from hybrid retriever (dense + BM25 + RRF)
-    2. Rerank with cross-encoder for precision
-    3. Generate grounded answer with LLM
+    Requires X-API-Key header when auth is enabled.
+    Searches the tenant's namespaced collection.
     """
     start = time.perf_counter()
     retriever = _get_retriever()
@@ -227,10 +231,13 @@ async def query(request: QueryRequest) -> QueryResponse:
 
 
 @app.post("/v1/query/stream")
-async def query_stream(request: QueryRequest) -> StreamingResponse:
+async def query_stream(
+    request: QueryRequest,
+    tenant: TenantInfo = Depends(require_tenant),
+) -> StreamingResponse:
     """Streaming RAG: retrieve -> rerank -> stream generation via SSE.
 
-    Returns Server-Sent Events with token-by-token generation.
+    Requires X-API-Key header when auth is enabled.
     """
     retriever = _get_retriever()
     reranker = _get_reranker()

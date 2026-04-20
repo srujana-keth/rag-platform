@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     generation_max_tokens: int = 1024
     generation_temperature: float = 0.1
 
+    # --- Auth ---
+    require_auth: bool = False  # set True in production
+
     # --- Server ---
     rag_host: str = "0.0.0.0"
     rag_port: int = 8000

@@ -1,0 +1,65 @@
+# Default values for rag-platform Helm chart
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/srujanaketh/rag-platform
+  pullPolicy: IfNotPresent
+  tag: "latest"
+
+service:
+  type: ClusterIP
+  port: 8000
+
+# Environment variables for the RAG platform
+config:
+  qdrantUrl: "http://rag-platform-qdrant:6333"
+  embeddingModel: "all-MiniLM-L6-v2"
+  chunkSize: 512
+  chunkOverlap: 64
+  generationModel: "gpt-4o-mini"
+  generationProvider: "openai"
+  requireAuth: "false"
+
+# Secrets (provide via --set or external secret manager)
+secrets:
+  openaiApiKey: ""
+  anthropicApiKey: ""
+  qdrantApiKey: ""
+
+resources:
+  limits:
+    cpu: "2"
+    memory: 2Gi
+  requests:
+    cpu: 500m
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# Qdrant sub-chart configuration
+qdrant:
+  enabled: true
+  replicaCount: 1
+  persistence:
+    size: 10Gi
+
+# Health check probes
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 15
+
+readinessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
