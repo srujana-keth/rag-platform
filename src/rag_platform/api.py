@@ -1,16 +1,26 @@
-"""FastAPI application — the HTTP layer.
+"""FastAPI application -- the HTTP layer.
 
 Routes:
-  POST /v1/ingest   — upload and index a document
-  POST /v1/query    — retrieve chunks for a query
-  GET  /health      — liveness check
+  POST /v1/ingest    - upload and index a document
+  POST /v1/query     - retrieve + rerank + generate (full RAG)
+  POST /v1/query/stream - streaming SSE version of query
+  GET  /health       - liveness check
+
+Week 4 additions:
+  - Cross-encoder reranking in the query pipeline
+  - LLM generation with RAG context
+  - Server-Sent Events (SSE) streaming
+  - Rate limiting per IP (60 req/min)
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
+from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from rag_platform.config import settings
@@ -19,21 +29,58 @@ from rag_platform.ingestion.embedder import Embedder
 from rag_platform.models import Document, QueryRequest, QueryResponse, RetrievedChunk
 from rag_platform.retrieval.dense import DenseRetriever
 from rag_platform.retrieval.hybrid import HybridRetriever
+from rag_platform.retrieval.reranker import BaseReranker, CrossEncoderReranker, NoOpReranker
 from rag_platform.retrieval.sparse import BM25Retriever
 
 app = FastAPI(
     title="rag-platform",
-    version="0.1.0",
+    version="0.2.0",
     description="Production RAG-as-a-Service API",
 )
 
-# --- Lazy-initialized components ---
-# These are created on first request, not at import time.
-# This avoids loading heavy models (sentence-transformers) on startup
-# unless someone actually calls the API.
+
+# ---------------------------------------------------------------------------
+# Rate limiting middleware (simple in-memory, per IP)
+# ---------------------------------------------------------------------------
+_rate_limit_store: dict[str, list[float]] = {}
+RATE_LIMIT_WINDOW = 60.0  # seconds
+RATE_LIMIT_MAX = 60  # requests per window
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next: Any) -> Any:
+    """Simple sliding-window rate limiter per client IP."""
+    if request.url.path == "/health":
+        return await call_next(request)
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+
+    # Clean old entries
+    timestamps = _rate_limit_store.get(client_ip, [])
+    timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW]
+
+    if len(timestamps) >= RATE_LIMIT_MAX:
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Try again later."},
+        )
+
+    timestamps.append(now)
+    _rate_limit_store[client_ip] = timestamps
+
+    return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# Lazy-initialized components
+# ---------------------------------------------------------------------------
 _embedder: Embedder | None = None
 _retriever: HybridRetriever | None = None
 _chunker: RecursiveChunker | None = None
+_reranker: BaseReranker | None = None
 
 
 def _get_embedder() -> Embedder:
@@ -67,7 +114,19 @@ def _get_chunker() -> RecursiveChunker:
     return _chunker
 
 
-# --- Request/Response models ---
+def _get_reranker() -> BaseReranker:
+    global _reranker
+    if _reranker is None:
+        try:
+            _reranker = CrossEncoderReranker()
+        except ImportError:
+            _reranker = NoOpReranker()
+    return _reranker
+
+
+# ---------------------------------------------------------------------------
+# Request / Response models
+# ---------------------------------------------------------------------------
 
 
 class IngestRequest(BaseModel):
@@ -88,7 +147,9 @@ class IngestResponse(BaseModel):
     chunks_indexed: dict[str, int]
 
 
-# --- Routes ---
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
 
 
 @app.get("/health")
@@ -129,35 +190,128 @@ async def ingest(request: IngestRequest) -> IngestResponse:
 
 @app.post("/v1/query", response_model=QueryResponse)
 async def query(request: QueryRequest) -> QueryResponse:
-    """Query the RAG system: retrieve relevant chunks.
+    """Full RAG pipeline: retrieve -> rerank -> generate.
 
-    Generation is added in Week 4. For now, returns retrieved
-    chunks without LLM-generated answers.
+    1. Retrieve candidates from hybrid retriever (dense + BM25 + RRF)
+    2. Rerank with cross-encoder for precision
+    3. Generate grounded answer with LLM
     """
     start = time.perf_counter()
     retriever = _get_retriever()
+    reranker = _get_reranker()
 
-    results: list[RetrievedChunk] = retriever.search(
+    # Step 1: Retrieve candidates
+    candidates: list[RetrievedChunk] = retriever.search(
         query=request.query,
+        top_k=settings.retrieval_top_k,
+    )
+
+    # Step 2: Rerank
+    reranked = reranker.rerank(
+        query=request.query,
+        results=candidates,
         top_k=request.top_k,
     )
 
+    # Step 3: Generate answer
+    answer = _generate_answer(request.query, reranked)
+
     elapsed_ms = (time.perf_counter() - start) * 1000
-
-    # Build context from retrieved chunks (for future generation)
-    context_parts = [r.chunk.content for r in results]
-    if context_parts:
-        context_text = "\n\n---\n\n".join(context_parts)
-    else:
-        context_text = "No relevant context found."
-
-    answer = (
-        f"[Generation coming in Week 4] "
-        f"Retrieved {len(results)} chunks.\n\nContext:\n{context_text}"
-    )
 
     return QueryResponse(
         answer=answer,
-        sources=results,
+        sources=reranked,
+        model=settings.generation_model,
         latency_ms=round(elapsed_ms, 2),
     )
+
+
+@app.post("/v1/query/stream")
+async def query_stream(request: QueryRequest) -> StreamingResponse:
+    """Streaming RAG: retrieve -> rerank -> stream generation via SSE.
+
+    Returns Server-Sent Events with token-by-token generation.
+    """
+    retriever = _get_retriever()
+    reranker = _get_reranker()
+
+    candidates = retriever.search(
+        query=request.query,
+        top_k=settings.retrieval_top_k,
+    )
+    reranked = reranker.rerank(
+        query=request.query,
+        results=candidates,
+        top_k=request.top_k,
+    )
+
+    return StreamingResponse(
+        _sse_generator(request.query, reranked),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _generate_answer(query: str, context: list[RetrievedChunk]) -> str:
+    """Generate a non-streaming answer. Falls back gracefully."""
+    if not context:
+        return "No relevant context found to answer the question."
+
+    try:
+        from rag_platform.generation.base import RAGGenerator
+
+        gen = RAGGenerator(
+            provider=settings.generation_provider,
+            model=settings.generation_model,
+            max_tokens=settings.generation_max_tokens,
+            temperature=settings.generation_temperature,
+        )
+        result = gen.generate(query=query, context=context, stream=False)
+        if isinstance(result, str):
+            return result
+        return "".join(result)
+    except (ImportError, ValueError):
+        # No generation provider available -- return context summary
+        parts = [r.chunk.content for r in context]
+        context_text = "\n\n---\n\n".join(parts)
+        return (
+            f"[Generation unavailable] Retrieved {len(context)} chunks.\n\nContext:\n{context_text}"
+        )
+
+
+async def _sse_generator(
+    query: str,
+    context: list[RetrievedChunk],
+) -> AsyncIterator[str]:
+    """Yield Server-Sent Events from the LLM stream."""
+    import json
+
+    if not context:
+        yield f"data: {json.dumps({'token': 'No relevant context found.'})}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    try:
+        from rag_platform.generation.base import RAGGenerator
+
+        gen = RAGGenerator(
+            provider=settings.generation_provider,
+            model=settings.generation_model,
+            max_tokens=settings.generation_max_tokens,
+            temperature=settings.generation_temperature,
+        )
+        result = gen.generate(query=query, context=context, stream=True)
+
+        if isinstance(result, str):
+            yield f"data: {json.dumps({'token': result})}\n\n"
+        else:
+            for token in result:
+                yield f"data: {json.dumps({'token': token})}\n\n"
+    except (ImportError, ValueError) as e:
+        yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+    yield "data: [DONE]\n\n"

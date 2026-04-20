@@ -56,11 +56,13 @@ class TestBM25Retriever:
 
     def test_source_is_bm25(self) -> None:
         # BM25 needs multiple docs with differing term frequencies
-        chunks = _make_chunks([
-            "Python is a great programming language for data science",
-            "Java is used in enterprise software development",
-            "The weather is sunny and warm today in California",
-        ])
+        chunks = _make_chunks(
+            [
+                "Python is a great programming language for data science",
+                "Java is used in enterprise software development",
+                "The weather is sunny and warm today in California",
+            ]
+        )
         self.retriever.index_chunks(chunks)
         results = self.retriever.search("Python data science")
         assert len(results) >= 1
